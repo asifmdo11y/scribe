@@ -1,79 +1,86 @@
 # scribe
 
-Scan Python files and insert stub docstrings wherever they're missing. Saves you the annoying work of writing the boilerplate — you just fill in the descriptions.
+Generates real docstrings for your Python code using Claude.
+
+Not stubs — scribe reads the actual function body and writes documentation that describes what the code does. Point it at a file or directory and it writes docstrings directly into your source.
 
 ```
-$ python scribe.py ./myproject --dry-run
+$ python scribe.py ./src
 
-[scribe] found 23 Python file(s) in /Users/asif/myproject
-[scribe] myproject/api/routes.py: 4 missing docstring(s)
-  routes.py:12 function 'create_user'
-    would insert: '"""TODO: describe create_user.\n\n    Args:\n        payload: TODO\n    ..."""'
-  routes.py:31 function 'get_user_by_id'
-    would insert: '"""TODO: describe get_user_by_id.\n\n    Args:\n        user_id: TODO\n    ..."""'
+[scribe] 14 Python file(s) in /Users/asif/myproject/src
+  routes.py: 6 missing docstring(s)
+  models.py: 4 missing docstring(s)
+  utils.py: 3 missing docstring(s)
 
-[scribe] would add 11 docstring(s)
+[scribe] added 13 docstring(s)
 ```
 
-Then run without `--dry-run` to actually write them:
+Before:
 
+```python
+def normalize_phone(value, country_code="US"):
+    if not value:
+        return None
+    digits = re.sub(r"\D", "", value)
+    if country_code == "US" and len(digits) == 10:
+        return f"+1{digits}"
+    return f"+{digits}" if not digits.startswith("+") else digits
 ```
-$ python scribe.py ./myproject
 
-[scribe] added 11 docstring(s)
-[scribe] done — you'll want to fill in the TODOs
+After:
+
+```python
+def normalize_phone(value, country_code="US"):
+    """Normalize a phone number string to E.164 format.
+
+    Args:
+        value: Raw phone number string, may contain formatting characters.
+        country_code: ISO country code used to apply country-specific rules.
+
+    Returns:
+        E.164 formatted phone string (e.g. "+14155551234"), or None if input is empty.
+    """
+    if not value:
+        return None
+    ...
+```
+
+## setup
+
+```bash
+git clone https://github.com/asifmdo11y/scribe
+cd scribe
+pip install -r requirements.txt
+export ANTHROPIC_API_KEY=sk-ant-...
+python scribe.py /path/to/your/project --dry-run
 ```
 
 ## usage
 
 ```bash
-python scribe.py                        # process current directory
-python scribe.py ./src                  # process a specific directory
-python scribe.py mymodule.py            # process a single file
-python scribe.py . --dry-run            # preview changes
-python scribe.py . -v                   # verbose (show all files)
-python scribe.py . --exclude tests migrations   # skip directories
+python scribe.py ./src                         # document all Python files
+python scribe.py mymodule.py                   # single file
+python scribe.py . --dry-run                   # preview what would be added
+python scribe.py . --exclude tests migrations  # skip directories
 ```
 
-## what it adds
+## how it works
 
-For functions it generates:
+1. parses Python files with the `ast` module to find functions and classes missing docstrings
+2. batches up to 8 targets per API call to keep costs low
+3. sends the actual function source to Claude — not just the signature
+4. Claude reads the implementation and writes a description of what it actually does
+5. inserts the docstrings directly into the source file, preserving indentation
 
-```python
-def process_order(order_id, user, notify=False):
-    """TODO: describe process_order.
+One-liner functions (single statement body) are skipped — they rarely need documentation.
 
-    Args:
-        order_id: TODO
-        user: TODO
-        notify: TODO
+## requirements
 
-    Returns:
-        bool: TODO
-    """
-    ...
-```
-
-For classes it adds a simple one-liner stub. One-liner functions (single statement body) are skipped since they usually don't need documentation.
-
-## install
-
-```bash
-git clone https://github.com/asifmdo11y/scribe
-cd scribe
-python scribe.py /path/to/your/project --dry-run
-```
-
-No dependencies — uses the standard `ast` module.
+- Python 3.10+
+- `ANTHROPIC_API_KEY` environment variable
 
 ## notes
 
-- doesn't touch files that already have docstrings where they belong
-- skips `self` and `cls` from the args list
-- skips `.venv`, `__pycache__`, `build`, etc. automatically
-- doesn't touch one-liner functions
-- works on Python 3.10+
+Scribe processes files in batches of 8 to balance speed and API cost. A typical 1000-line module with 20 undocumented functions costs a few cents and takes about 30 seconds.
 
----
-
-authored by asif
+Run with `--dry-run` first to see what would be touched. The insertions are reversible via `git diff` / `git checkout`.

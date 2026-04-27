@@ -1,240 +1,303 @@
 #!/usr/bin/env python3
 """
-scribe - add missing docstrings to Python functions and classes
+scribe - generate real docstrings for Python functions using Claude
+
+reads Python source files, finds functions and classes missing docstrings,
+sends the actual code to Claude, and writes meaningful documentation back
+into the files. not stubs — actual descriptions based on what the code does.
 """
 
-import ast
+import os
 import sys
+import ast
+import json
 import argparse
-import textwrap
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Optional
 
+import anthropic
+
 
 @dataclass
-class Missing:
-    node_type: str   # "function" or "class"
+class Target:
+    node_type: str       # "function" or "class"
     name: str
     lineno: int
-    args: list[str]
-    returns: Optional[str]
-    file: Path
+    end_lineno: int
+    source: str          # the actual source code of this function/class
+    indent: int          # indentation of the body
 
 
-def get_arg_names(func: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
-    args = func.args
-    names = [a.arg for a in args.posonlyargs + args.args + args.kwonlyargs]
-    # skip self/cls — those don't need documenting
-    return [n for n in names if n not in ("self", "cls")]
+DOCSTRING_PROMPT = """You are a Python developer writing docstrings for existing code.
 
+Read the following Python {node_type} and write a concise, accurate Google-style docstring.
 
-def get_return_annotation(func: ast.FunctionDef | ast.AsyncFunctionDef) -> Optional[str]:
-    if func.returns is None:
-        return None
-    try:
-        return ast.unparse(func.returns)
-    except Exception:
-        return None
+Rules:
+- Describe what it does, not how it does it
+- Use the actual parameter names from the signature
+- Only include Args section if there are non-trivial parameters (skip self/cls)
+- Only include Returns section if it returns something meaningful
+- Only include Raises section if exceptions are explicitly raised
+- Keep it concise — if a function is simple, one line is fine
+- Don't pad with obvious information ("This function takes x and returns y")
+- Don't write "TODO" — write the actual docstring based on the code
+
+{node_type} source:
+```python
+{source}
+```
+
+Return only the docstring content (without triple quotes), nothing else.
+If a one-liner suffices, return just that one line. Otherwise use the multi-line format:
+
+First line summary.
+
+Args:
+    param_name: Description.
+
+Returns:
+    Description of return value.
+"""
+
+BATCH_PROMPT = """You are a Python developer writing docstrings for existing code.
+
+Below are {n} Python functions/classes that need docstrings. For each one, write a
+concise, accurate Google-style docstring based on what the code actually does.
+
+Rules:
+- Describe what it does, not how it does it
+- Only include Args/Returns/Raises if they add real value
+- Keep simple functions to one line
+- Don't write "TODO" or placeholder text
+- Base the description on the actual implementation
+
+Return a JSON object mapping function name to docstring content (without triple quotes):
+{{
+  "function_name": "docstring content here",
+  ...
+}}
+
+Functions:
+{functions}
+
+Return only valid JSON.
+"""
 
 
 def has_docstring(node) -> bool:
-    """Check if the first statement of a function/class body is a string literal."""
     if not node.body:
         return False
     first = node.body[0]
-    if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
-        return isinstance(first.value.value, str)
-    return False
+    return (
+        isinstance(first, ast.Expr)
+        and isinstance(first.value, ast.Constant)
+        and isinstance(first.value.value, str)
+    )
 
 
-def collect_missing(tree: ast.AST, file: Path) -> list[Missing]:
-    missing = []
+def get_body_indent(source_lines: list[str], def_lineno: int) -> int:
+    """Figure out the indentation of the function body."""
+    # look for first non-empty line after the def
+    for line in source_lines[def_lineno:]:
+        stripped = line.lstrip()
+        if stripped and not stripped.startswith("#"):
+            return len(line) - len(stripped)
+    return 4  # fallback
+
+
+def collect_targets(source: str, file: Path) -> list[Target]:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+
+    lines = source.splitlines()
+    targets = []
 
     class Visitor(ast.NodeVisitor):
         def visit_FunctionDef(self, node):
-            self._check_func(node)
+            self._check(node, "function")
             self.generic_visit(node)
 
         def visit_AsyncFunctionDef(self, node):
-            self._check_func(node)
+            self._check(node, "function")
             self.generic_visit(node)
-
-        def _check_func(self, node):
-            # skip private/dunder methods? debatable. let's include them.
-            if has_docstring(node):
-                return
-            # skip very short functions — one-liners probably don't need docs
-            if len(node.body) == 1:
-                return
-            args = get_arg_names(node)
-            ret = get_return_annotation(node)
-            missing.append(Missing(
-                node_type="function",
-                name=node.name,
-                lineno=node.lineno,
-                args=args,
-                returns=ret,
-                file=file,
-            ))
 
         def visit_ClassDef(self, node):
-            if not has_docstring(node):
-                missing.append(Missing(
-                    node_type="class",
-                    name=node.name,
-                    lineno=node.lineno,
-                    args=[],
-                    returns=None,
-                    file=file,
-                ))
+            self._check(node, "class")
             self.generic_visit(node)
 
+        def _check(self, node, kind):
+            if has_docstring(node):
+                return
+            # skip one-liners — they usually don't need docs
+            if kind == "function" and hasattr(node, "end_lineno"):
+                if node.end_lineno - node.lineno <= 1:
+                    return
+
+            start = node.lineno - 1
+            end = getattr(node, "end_lineno", node.lineno)
+            node_source = "\n".join(lines[start:end])
+            body_indent = get_body_indent(lines, node.lineno)  # lineno is 1-indexed, body starts after
+
+            targets.append(Target(
+                node_type=kind,
+                name=node.name,
+                lineno=node.lineno,
+                end_lineno=end,
+                source=node_source,
+                indent=body_indent,
+            ))
+
     Visitor().visit(tree)
-    return missing
+    return targets
 
 
-def generate_docstring(m: Missing, indent: int = 4) -> str:
-    """Build a template docstring for a missing item."""
-    pad = " " * indent
+def generate_docstrings_batch(client: anthropic.Anthropic, targets: list[Target]) -> dict[str, str]:
+    """Send up to ~10 functions in one request to save API calls."""
+    functions_text = "\n\n".join(
+        f"--- {t.name} ({t.node_type}) ---\n```python\n{t.source}\n```"
+        for t in targets
+    )
 
-    if m.node_type == "class":
-        return f'{pad}"""{m.name}."""'
+    message = client.messages.create(
+        model="claude-opus-4-5",
+        max_tokens=3000,
+        messages=[{
+            "role": "user",
+            "content": BATCH_PROMPT.format(n=len(targets), functions=functions_text)
+        }]
+    )
 
-    lines = [f'{pad}"""TODO: describe {m.name}.']
+    raw = message.content[0].text.strip()
+    if raw.startswith("```"):
+        raw = raw.split("```")[1]
+        if raw.startswith("json"):
+            raw = raw[4:]
 
-    if m.args:
-        lines.append("")
-        lines.append(f"{pad}Args:")
-        for arg in m.args:
-            lines.append(f"{pad}    {arg}: TODO")
-
-    if m.returns and m.returns not in ("None", "None"):
-        lines.append("")
-        lines.append(f"{pad}Returns:")
-        lines.append(f"{pad}    {m.returns}: TODO")
-
-    if len(lines) == 1:
-        # no args or return, keep it a one-liner
-        return f'{pad}"""TODO: describe {m.name}."""'
-
-    lines.append(f'{pad}"""')
-    return "\n".join(lines)
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
 
 
-def apply_docstrings(file: Path, missing: list[Missing], dry_run: bool) -> int:
-    """Insert docstrings into the file. Returns number of insertions."""
-    if not missing:
-        return 0
+def insert_docstrings(source: str, targets: list[Target], docstrings: dict[str, str]) -> str:
+    """Insert generated docstrings into source. Works backwards to preserve line numbers."""
+    lines = source.splitlines(keepends=True)
+    sorted_targets = sorted(targets, key=lambda t: t.lineno, reverse=True)
 
-    lines = file.read_text().splitlines(keepends=True)
+    for target in sorted_targets:
+        doc_content = docstrings.get(target.name)
+        if not doc_content:
+            continue
 
-    # sort by line number in reverse so insertions don't shift subsequent indices
-    missing_sorted = sorted(missing, key=lambda m: m.lineno, reverse=True)
-
-    for m in missing_sorted:
-        # find the line with the def/class statement
-        def_line = m.lineno - 1  # 0-indexed
-
-        # find the opening colon line (handles multi-line signatures)
-        insert_after = def_line
-        for i in range(def_line, min(def_line + 20, len(lines))):
+        # find the colon that ends the def/class signature
+        insert_after = target.lineno - 1  # 0-indexed
+        for i in range(target.lineno - 1, min(target.lineno + 15, len(lines))):
             if lines[i].rstrip().endswith(":"):
                 insert_after = i
                 break
 
-        # figure out indentation of the body
-        body_indent = 4  # default
-        if insert_after + 1 < len(lines):
-            next_line = lines[insert_after + 1]
-            stripped = next_line.lstrip()
-            if stripped:
-                body_indent = len(next_line) - len(stripped)
+        pad = " " * target.indent
+        doc_content = doc_content.strip()
 
-        docstring = generate_docstring(m, indent=body_indent)
-        insertion = docstring + "\n"
-
-        if dry_run:
-            print(f"  {m.file.name}:{m.lineno} {m.node_type} {m.name!r}")
-            print(f"    would insert: {docstring.strip()!r}")
-            print()
+        if "\n" in doc_content:
+            # multi-line
+            doc_lines = doc_content.splitlines()
+            formatted = f'{pad}"""{doc_lines[0]}\n'
+            for dl in doc_lines[1:]:
+                formatted += f"{pad}{dl}\n" if dl.strip() else "\n"
+            formatted += f'{pad}"""\n'
         else:
-            lines.insert(insert_after + 1, insertion)
+            # single line
+            formatted = f'{pad}"""{doc_content}"""\n'
 
-    if not dry_run:
-        file.write_text("".join(lines))
+        lines.insert(insert_after + 1, formatted)
 
-    return len(missing)
+    return "".join(lines)
 
 
-def process_file(file: Path, dry_run: bool, verbose: bool) -> int:
-    try:
-        source = file.read_text()
-        tree = ast.parse(source, filename=str(file))
-    except SyntaxError as e:
-        print(f"[scribe] skipping {file}: syntax error — {e}")
+def process_file(client: anthropic.Anthropic, file: Path, dry_run: bool, batch_size: int = 8) -> int:
+    source = file.read_text(encoding="utf-8", errors="replace")
+    targets = collect_targets(source, file)
+
+    if not targets:
         return 0
 
-    missing = collect_missing(tree, file)
-    if not missing:
-        if verbose:
-            print(f"[scribe] {file}: all good")
+    print(f"  {file.name}: {len(targets)} missing docstring(s)", flush=True)
+
+    if dry_run:
+        for t in targets:
+            print(f"    line {t.lineno}: {t.node_type} '{t.name}'")
+        return len(targets)
+
+    # process in batches to avoid giant prompts
+    all_docstrings = {}
+    for i in range(0, len(targets), batch_size):
+        batch = targets[i:i + batch_size]
+        result = generate_docstrings_batch(client, batch)
+        all_docstrings.update(result)
+
+    if not all_docstrings:
+        print(f"    (no docstrings generated)")
         return 0
 
-    if verbose or dry_run:
-        print(f"[scribe] {file}: {len(missing)} missing docstring(s)")
+    new_source = insert_docstrings(source, targets, all_docstrings)
+    file.write_text(new_source)
 
-    return apply_docstrings(file, missing, dry_run=dry_run)
+    return len(all_docstrings)
 
 
 def find_python_files(root: Path, exclude: list[str]) -> list[Path]:
+    skip_dirs = {".venv", "venv", "__pycache__", "node_modules", ".git",
+                 "site-packages", "dist", "build", ".tox", "eggs"}
+    skip_dirs.update(exclude)
+
     files = []
     for path in root.rglob("*.py"):
-        # skip common junk directories
-        parts = path.parts
-        skip = False
-        for part in parts:
-            if part in (".venv", "venv", "__pycache__", "node_modules", ".git", "site-packages", "dist", "build") + tuple(exclude):
-                skip = True
-                break
-        if not skip:
+        if not any(part in skip_dirs for part in path.parts):
             files.append(path)
     return sorted(files)
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="scribe - fill in missing docstrings in Python files"
+        description="scribe - generate docstrings for Python code using Claude"
     )
-    parser.add_argument("path", nargs="?", default=".", help="file or directory to process")
-    parser.add_argument("--dry-run", action="store_true", help="show what would be added without writing")
-    parser.add_argument("--verbose", "-v", action="store_true", help="show all files checked")
-    parser.add_argument("--exclude", nargs="*", default=[], help="directory names to skip")
+    parser.add_argument("path", nargs="?", default=".", help="file or directory")
+    parser.add_argument("--dry-run", action="store_true", help="show what would be documented without writing")
+    parser.add_argument("--exclude", nargs="*", default=[], metavar="DIR")
     args = parser.parse_args()
+
+    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    if not api_key:
+        print("[scribe] ANTHROPIC_API_KEY not set")
+        sys.exit(1)
+
+    client = anthropic.Anthropic(api_key=api_key)
 
     target = Path(args.path).resolve()
 
     if target.is_file():
-        if not target.suffix == ".py":
-            print(f"[scribe] {target} doesn't look like a Python file")
-            sys.exit(1)
         files = [target]
     elif target.is_dir():
         files = find_python_files(target, args.exclude)
-        print(f"[scribe] found {len(files)} Python file(s) in {target}")
+        print(f"[scribe] {len(files)} Python file(s) in {target}")
     else:
         print(f"[scribe] {target} not found")
         sys.exit(1)
 
+    if args.dry_run:
+        print("[scribe] dry run — no files will be modified\n")
+
     total = 0
     for f in files:
-        count = process_file(f, dry_run=args.dry_run, verbose=args.verbose)
+        count = process_file(client, f, dry_run=args.dry_run)
         total += count
 
     action = "would add" if args.dry_run else "added"
     print(f"\n[scribe] {action} {total} docstring(s)")
-    if total and not args.dry_run:
-        print("[scribe] done — you'll want to fill in the TODOs")
 
 
 if __name__ == "__main__":
